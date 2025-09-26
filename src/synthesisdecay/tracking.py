@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Union
 from datetime import datetime
 import pandas as pd
+import time
+import itertools
 
 try:
     import btrack
@@ -84,9 +86,9 @@ class CellTracker:
             logger.info("Using relaxed tracking settings for unreliable segmentation")
     
     def masks_to_objects(self, 
-                        segmentation_masks: np.ndarray,
-                        pixel_size: float = 1.0,
-                        time_interval: float = 1.0) -> np.ndarray:
+                       segmentation_masks: np.ndarray,
+                       pixel_size: float = 1.0,
+                       time_interval: float = 1.0) -> np.ndarray:
         """
         Convert segmentation masks to btrack objects format.
         
@@ -96,7 +98,7 @@ class CellTracker:
             time_interval: Time between frames in minutes
             
         Returns:
-            numpy array with columns: [t, ID, x, y, z]
+            numpy array with columns: [t, x, y, z, ID]
         """
         logger.info(f"Converting masks to objects: {segmentation_masks.shape}")
         
@@ -124,13 +126,13 @@ class CellTracker:
                 centroid_y = np.mean(y_coords)
                 centroid_x = np.mean(x_coords)
                 
-                # Create object data in btrack format: [t, ID, x, y, z]
+                # Create object data in btrack format: [t, x, y, z, ID]
                 obj_data = [
                     float(t),            # timepoint
-                    float(label),        # ID (will be reassigned by tracker)
                     float(centroid_x),   # x position
                     float(centroid_y),   # y position
-                    0.0                  # z position (2D data)
+                    0.0,                 # z position (2D data)
+                    float(label)         # original segmentation label
                 ]
                 
                 objects_data.append(obj_data)
@@ -189,8 +191,9 @@ class CellTracker:
             else:
                 # Auto-detect volume from data
                 if objects.size > 0:
-                    max_x = np.max(objects[:, 2])  # x coordinates are in column 2
-                    max_y = np.max(objects[:, 3])  # y coordinates are in column 3
+                    # objects columns: [t, x, y, z, ID]
+                    max_x = np.max(objects[:, 1])  # x coordinates are in column 1
+                    max_y = np.max(objects[:, 2])  # y coordinates are in column 2
                     tracker.volume = ((0, max_x), (0, max_y), (-1e5, 1e5))
             
             # Append objects
@@ -234,30 +237,9 @@ class CellTracker:
         """
         track_data = []
         
-        # Calculate coordinate scaling factors to correct btrack's internal scaling
+        # No coordinate scaling: btrack returns coordinates in same pixel units
+        # as provided; keep 1.0 factors for clarity
         x_scale, y_scale = 1.0, 1.0
-        if input_objects is not None:
-            # Get input coordinate ranges
-            input_x_range = input_objects[:, 2].max() - input_objects[:, 2].min()
-            input_y_range = input_objects[:, 3].max() - input_objects[:, 3].min()
-            
-            # Get output coordinate ranges from btrack
-            output_x_vals, output_y_vals = [], []
-            for track in tracks:
-                if hasattr(track, 'x') and hasattr(track, 'y'):
-                    x_vals = np.array(track.x) if not isinstance(track.x, np.ndarray) else track.x
-                    y_vals = np.array(track.y) if not isinstance(track.y, np.ndarray) else track.y
-                    output_x_vals.extend(x_vals)
-                    output_y_vals.extend(y_vals)
-            
-            if output_x_vals and output_y_vals:
-                output_x_range = max(output_x_vals) - min(output_x_vals)
-                output_y_range = max(output_y_vals) - min(output_y_vals)
-                
-                x_scale = input_x_range / output_x_range if output_x_range > 0 else 1.0
-                y_scale = input_y_range / output_y_range if output_y_range > 0 else 1.0
-                
-                logger.info(f"Applying coordinate scaling correction: X={x_scale:.2f}, Y={y_scale:.2f}")
         
         for track in tracks:
             # Handle different btrack object types (Tracklet vs Track)
@@ -322,8 +304,8 @@ class CellTracker:
                             'root_id': root_id,
                             'generation': generation,
                             'timepoint': int(times[i]),
-                            'x': float(x_positions[i]) * x_scale,  # Apply scaling correction
-                            'y': float(y_positions[i]) * y_scale,  # Apply scaling correction
+                            'x': float(x_positions[i]),
+                            'y': float(y_positions[i]), 
                             'z': float(z_positions[i]),
                             'area': 0.0,  # Not available in Tracklet format
                             'volume': 0.0,  # Not available in Tracklet format
@@ -393,6 +375,164 @@ class CellTracker:
         
         logger.info(f"Tracks saved to: {output_path}")
         return output_path
+
+
+def _compute_track_lengths(tracks: List[Any]) -> List[int]:
+    """Compute per-track lengths robustly across btrack versions."""
+    lengths: List[int] = []
+    for track in tracks:
+        if hasattr(track, 't'):
+            try:
+                lengths.append(len(track.t))
+                continue
+            except Exception:
+                pass
+        if hasattr(track, 'refs'):
+            try:
+                lengths.append(len(track.refs))
+                continue
+            except Exception:
+                pass
+        if hasattr(track, 'track'):
+            try:
+                lengths.append(len(track.track))
+                continue
+            except Exception:
+                pass
+        lengths.append(1)
+    return lengths
+
+
+def sweep_tracking_parameters(
+    segmentation_zarr_path: Union[str, Path],
+    base_params: Optional[Dict[str, Any]] = None,
+    sweep_values: Optional[Dict[str, List[Any]]] = None,
+    *,
+    grid: bool = False,
+    pixel_size: float = 1.0,
+    time_interval: float = 1.0,
+    limit_timepoints: Optional[int] = None,
+    save_csv_path: Optional[Union[str, Path]] = None
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Run a parameter sweep over CellTracker settings and report track length stats.
+
+    Args:
+        segmentation_zarr_path: Path to segmentation zarr (T, Y, X)
+        base_params: Baseline tracker kwargs (e.g., dict(max_search_radius=100, ...))
+        sweep_values: Mapping of parameter -> list of values to try
+        grid: If True, run full Cartesian product; if False, sweep one parameter at a time
+        pixel_size: Pixel size for object creation (not used in 2D coordinates)
+        time_interval: Time between frames
+        limit_timepoints: If set, only use first N timepoints for speed
+        save_csv_path: If set, save summary CSV here (defaults next to zarr)
+
+    Returns:
+        (results_df, best_config_by_mean_length)
+    """
+    seg_path = Path(segmentation_zarr_path)
+    logger.info(f"Parameter sweep on segmentation: {seg_path}")
+
+    # Load segmentation and create objects once
+    seg_data = zarr.open_array(str(seg_path), mode='r')
+    if limit_timepoints is not None:
+        seg_vol = seg_data[:limit_timepoints]
+        logger.info(f"Using first {limit_timepoints} timepoints for sweep: {seg_vol.shape}")
+    else:
+        seg_vol = seg_data[:]
+        logger.info(f"Using full segmentation volume: {seg_vol.shape}")
+
+    # Any CellTracker instance can generate objects; parameters do not affect this
+    temp_tracker = CellTracker()
+    objects = temp_tracker.masks_to_objects(segmentation_masks=seg_vol, pixel_size=pixel_size, time_interval=time_interval)
+    if objects.size == 0:
+        raise ValueError("No objects found in segmentation; cannot sweep parameters.")
+
+    # Build parameter configurations to test
+    base_params = dict(base_params or {})
+    sweep_values = dict(sweep_values or {})
+
+    configs_to_try: List[Dict[str, Any]] = []
+    # Always include the exact baseline first for reference
+    configs_to_try.append(dict(base_params))
+
+    if sweep_values:
+        if grid:
+            keys = list(sweep_values.keys())
+            for combo in itertools.product(*[sweep_values[k] for k in keys]):
+                cfg = dict(base_params)
+                cfg.update({k: v for k, v in zip(keys, combo)})
+                configs_to_try.append(cfg)
+        else:
+            # One-parameter-at-a-time sweep
+            for k, values in sweep_values.items():
+                for v in values:
+                    cfg = dict(base_params)
+                    cfg[k] = v
+                    configs_to_try.append(cfg)
+
+    # Deduplicate while preserving order
+    unique_configs: List[Dict[str, Any]] = []
+    seen = set()
+    for cfg in configs_to_try:
+        key = tuple(sorted(cfg.items()))
+        if key not in seen:
+            seen.add(key)
+            unique_configs.append(cfg)
+
+    # Run sweep
+    results: List[Dict[str, Any]] = []
+    for idx, cfg in enumerate(unique_configs):
+        start_ts = time.perf_counter()
+        tracker = CellTracker(**cfg)
+        tracks = tracker.track_objects(objects)
+        elapsed_s = time.perf_counter() - start_ts
+
+        lengths = _compute_track_lengths(tracks)
+        n_tracks = len(lengths)
+        min_len = int(min(lengths)) if lengths else 0
+        max_len = int(max(lengths)) if lengths else 0
+        mean_len = float(np.mean(lengths)) if lengths else 0.0
+
+        row = {
+            'run_index': idx,
+            'n_tracks': n_tracks,
+            'min_track_len': min_len,
+            'mean_track_len': mean_len,
+            'max_track_len': max_len,
+            'runtime_sec': elapsed_s,
+        }
+        # Record all parameters used
+        for k, v in cfg.items():
+            row[f'param__{k}'] = v
+
+        results.append(row)
+        logger.info(
+            f"Sweep run {idx}: min={min_len}, mean={mean_len:.2f}, max={max_len}, n_tracks={n_tracks}, time={elapsed_s:.1f}s, params={cfg}"
+        )
+
+    results_df = pd.DataFrame(results)
+
+    # Persist summary CSV
+    if save_csv_path is None:
+        save_csv_path = seg_path.with_name(f"{seg_path.stem}_param_sweep.csv")
+    save_csv_path = Path(save_csv_path)
+    try:
+        results_df.to_csv(save_csv_path, index=False)
+        logger.info(f"Parameter sweep results saved to: {save_csv_path}")
+    except Exception as e:
+        logger.warning(f"Could not save sweep CSV: {e}")
+
+    # Best by mean track length
+    if not results_df.empty:
+        best_idx = int(results_df['mean_track_len'].idxmax())
+        best_row = results_df.loc[best_idx].to_dict()
+        # Extract parameter subset
+        best_params = {k.replace('param__', ''): best_row[k] for k in best_row.keys() if k.startswith('param__')}
+    else:
+        best_params = dict(base_params)
+
+    return results_df, best_params
 
 
 def track_zarr_position(zarr_path: Union[str, Path],

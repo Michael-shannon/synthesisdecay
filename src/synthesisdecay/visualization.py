@@ -57,6 +57,104 @@ def set_plotting_style():
         'grid.alpha': 0.3,
         'axes.prop_cycle': plt.cycler('color', COLORBLIND_PALETTE)  # Use our colorblind palette
     })
+def _plot_shaded(ax, x, y, yerr, label: str, color: str):
+    line = ax.plot(x, y, label=label, color=color, marker='o', markersize=3, alpha=0.9)[0]
+    ax.fill_between(x, y - yerr, y + yerr, color=color, alpha=0.2)
+    return line
+
+
+def summarize_intensity(
+    df: pd.DataFrame,
+    *,
+    time_col: str = 'time_minutes',
+    intensity_col: str = 'mean_intensity',
+    by_cols: List[str] = ['condition', 'time_minutes']
+) -> pd.DataFrame:
+    """Compute mean and SEM of intensity for plotting.
+
+    Returns a DataFrame with columns by_cols + ['mean_intensity','sem_intensity','n']
+    """
+    if df.empty:
+        return df
+    g = df.groupby(by_cols)[intensity_col]
+    out = pd.DataFrame({
+        'mean_intensity': g.mean(),
+        'sem_intensity': g.sem(ddof=1),
+        'n': g.count(),
+    }).reset_index()
+    return out
+
+
+def plot_timecourses_shaded(
+    df: pd.DataFrame,
+    *,
+    condition_col: str = 'condition',
+    time_col: str = 'time_minutes',
+    intensity_col: str = 'mean_intensity',
+    layout: str = 'overlay',  # 'overlay' | 'small_multiples'
+    show_points: bool = False,
+    point_alpha: float = 0.15,
+    figsize: Tuple[int, int] = (12, 6),
+    title: Optional[str] = None,
+    save_path: Optional[Union[str, Path]] = None,
+) -> Tuple[plt.Figure, Union[plt.Axes, List[plt.Axes]]]:
+    """Plot shaded error regions per condition with either overlay or small multiples layout."""
+    set_plotting_style()
+    summary = summarize_intensity(df, time_col=time_col, intensity_col=intensity_col, by_cols=[condition_col, time_col])
+    conditions = summary[condition_col].unique().tolist()
+
+    if layout == 'overlay' or len(conditions) == 1:
+        fig, ax = plt.subplots(figsize=figsize)
+        for i, cond in enumerate(conditions):
+            sub = summary[summary[condition_col] == cond]
+            color = COLORBLIND_PALETTE[i % len(COLORBLIND_PALETTE)]
+            _plot_shaded(ax, sub[time_col].values, sub['mean_intensity'].values, sub['sem_intensity'].values, cond, color)
+            if show_points:
+                raw = df[df[condition_col] == cond]
+                ax.scatter(raw[time_col].values, raw[intensity_col].values, s=10, color=color, alpha=point_alpha)
+        ax.set_xlabel('Time (minutes)', fontweight='bold')
+        ax.set_ylabel('Mean Intensity', fontweight='bold')
+        if title:
+            ax.set_title(title, fontweight='bold', pad=15)
+        ax.grid(True, alpha=0.3, linestyle='--')
+        ax.legend(title='Condition')
+        if save_path:
+            save_path = Path(save_path)
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(save_path, dpi=300, bbox_inches='tight')
+        return fig, ax
+
+    # small multiples
+    n = len(conditions)
+    ncols = min(3, n)
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * 5, nrows * 4), squeeze=False, sharey=True)
+    for idx, cond in enumerate(conditions):
+        r, c = divmod(idx, ncols)
+        ax = axes[r][c]
+        sub = summary[summary[condition_col] == cond]
+        color = COLORBLIND_PALETTE[idx % len(COLORBLIND_PALETTE)]
+        _plot_shaded(ax, sub[time_col].values, sub['mean_intensity'].values, sub['sem_intensity'].values, cond, color)
+        if show_points:
+            raw = df[df[condition_col] == cond]
+            ax.scatter(raw[time_col].values, raw[intensity_col].values, s=10, color=color, alpha=point_alpha)
+        ax.set_title(cond, fontweight='bold')
+        ax.set_xlabel('Time (minutes)')
+        ax.set_ylabel('Mean Intensity')
+        ax.grid(True, alpha=0.3, linestyle='--')
+    # Hide any unused axes
+    total_axes = nrows * ncols
+    for j in range(n, total_axes):
+        r, c = divmod(j, ncols)
+        axes[r][c].axis('off')
+    if title:
+        fig.suptitle(title, fontweight='bold', y=1.02)
+    plt.tight_layout()
+    if save_path:
+        save_path = Path(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    return fig, list(axes.ravel())
 
 
 def plot_intensity_timecourse(
